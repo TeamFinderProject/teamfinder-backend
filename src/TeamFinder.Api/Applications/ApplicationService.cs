@@ -93,17 +93,7 @@ public sealed class ApplicationService(TeamFinderDbContext db, NotificationServi
             .OrderBy(a => a.ProjectRoleId).ThenBy(a => a.CreatedAt)
             .ToListAsync(ct);
 
-        return applications.Select(a =>
-        {
-            var userSkills = a.User.Skills.ToDictionary(s => s.SkillId, s => s.Level);
-            var interested = a.User.RoleInterests.Any(i => i.RoleTypeId == a.ProjectRole.RoleTypeId);
-            var match = MatchingService.Compute(a.ProjectRole, userSkills, interested).Summary;
-            var profile = ProfileService.ToDto(a.User);
-            return new ProjectApplicationDto(
-                a.Id, a.ProjectRoleId, a.ProjectRole.Title, a.Status, a.ClosureReason, a.Message, a.CreatedAt, a.DecidedAt,
-                new CandidateDto(a.UserId, profile.DisplayName, profile.Bio, profile.GithubUrl, profile.Skills, profile.InterestedRoleTypes),
-                match);
-        }).ToList();
+        return applications.Select(ToProjectApplicationDto).ToList();
     }
 
     /// <summary>Отозвать можно только свою заявку и только в PENDING (RULE-APP-03).</summary>
@@ -184,21 +174,7 @@ public sealed class ApplicationService(TeamFinderDbContext db, NotificationServi
         notifications.Add(application.UserId, NotificationType.ApplicationAccepted,
             $"Вас приняли в проект «{project.Title}» на роль {role.Title}", projectId);
 
-        // Остальные ожидающие заявки этого кандидата в проекте больше не нужны.
-        var otherOfCandidate = await db.Applications
-            .Where(a => a.ProjectId == projectId && a.UserId == application.UserId
-                        && a.Id != application.Id && a.Status == ApplicationStatus.Pending)
-            .ToListAsync(ct);
-        ApplicationRules.Close(otherOfCandidate, ApplicationCloseReason.AcceptedAnotherRole, project.Title, now, notifications);
-
-        // Если это было последнее место — закрываем ожидающие заявки других кандидатов на роль.
-        if (occupied + 1 >= role.Capacity)
-        {
-            var othersOnRole = await db.Applications
-                .Where(a => a.ProjectRoleId == role.Id && a.Id != application.Id && a.Status == ApplicationStatus.Pending)
-                .ToListAsync(ct);
-            ApplicationRules.Close(othersOnRole, ApplicationCloseReason.RoleFilled, project.Title, now, notifications);
-        }
+        await CloseSupersededApplicationsAsync(application, occupied + 1 >= role.Capacity, now, ct);
 
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
@@ -208,6 +184,43 @@ public sealed class ApplicationService(TeamFinderDbContext db, NotificationServi
     private async Task<long> ProjectIdOfAsync(long applicationId, CancellationToken ct) =>
         await db.Applications.Where(a => a.Id == applicationId).Select(a => (long?)a.ProjectId).SingleOrDefaultAsync(ct)
         ?? throw AppException.NotFound("Заявка не найдена");
+
+    private async Task CloseSupersededApplicationsAsync(
+        Application accepted, bool roleFilled, DateTimeOffset now, CancellationToken ct)
+    {
+        var otherOfCandidate = await db.Applications
+            .Where(a => a.ProjectId == accepted.ProjectId && a.UserId == accepted.UserId
+                        && a.Id != accepted.Id && a.Status == ApplicationStatus.Pending)
+            .ToListAsync(ct);
+        ApplicationRules.Close(otherOfCandidate, ApplicationCloseReason.AcceptedAnotherRole,
+            accepted.Project.Title, now, notifications);
+
+        if (!roleFilled) return;
+
+        var othersOnRole = await db.Applications
+            .Where(a => a.ProjectRoleId == accepted.ProjectRoleId && a.Id != accepted.Id
+                        && a.Status == ApplicationStatus.Pending)
+            .ToListAsync(ct);
+        ApplicationRules.Close(othersOnRole, ApplicationCloseReason.RoleFilled,
+            accepted.Project.Title, now, notifications);
+    }
+
+    private static ProjectApplicationDto ToProjectApplicationDto(Application application)
+    {
+        var userSkills = application.User.Skills.ToDictionary(skill => skill.SkillId, skill => skill.Level);
+        var interested = application.User.RoleInterests.Any(interest =>
+            interest.RoleTypeId == application.ProjectRole.RoleTypeId);
+        var match = MatchingService.Compute(application.ProjectRole, userSkills, interested).Summary;
+        var profile = ProfileService.ToDto(application.User);
+
+        return new ProjectApplicationDto(
+            application.Id, application.ProjectRoleId, application.ProjectRole.Title,
+            application.Status, application.ClosureReason, application.Message,
+            application.CreatedAt, application.DecidedAt,
+            new CandidateDto(application.UserId, profile.DisplayName, profile.Bio, profile.GithubUrl,
+                profile.Skills, profile.InterestedRoleTypes),
+            match);
+    }
 
     private Task<int> OccupiedAsync(long roleId, CancellationToken ct) =>
         db.Memberships.CountAsync(m => m.ProjectRoleId == roleId && m.EndedAt == null, ct);
