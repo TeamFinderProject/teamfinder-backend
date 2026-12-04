@@ -271,23 +271,10 @@ public sealed class ProjectService(TeamFinderDbContext db, NotificationService n
                 "На роль уже подавали заявки: тип роли и навыки изменить нельзя. Закройте роль и создайте новую");
 
         if (typeChanges)
-        {
-            var names = await LoadRoleTypeNamesAsync([request.RoleTypeId!.Value], ct);
-            var oldName = await db.RoleTypes.Where(t => t.Id == role.RoleTypeId).Select(t => t.Name).SingleAsync(ct);
-            if (role.Title == oldName) role.Title = names[request.RoleTypeId.Value];
-            role.RoleTypeId = request.RoleTypeId.Value;
-        }
+            await ChangeRoleTypeAsync(role, request.RoleTypeId!.Value, ct);
 
         if (request.Requirements is not null)
-        {
-            await DictionaryGuard.EnsureSkillsExistAsync(db, request.Requirements.Select(r => r.SkillId).ToList(), ct);
-            db.RoleSkillRequirements.RemoveRange(role.SkillRequirements);
-            foreach (var r in request.Requirements)
-                db.RoleSkillRequirements.Add(new RoleSkillRequirement
-                {
-                    ProjectRoleId = role.Id, SkillId = r.SkillId, RequirementType = r.Type!.Value, MinimumLevel = r.MinimumLevel,
-                });
-        }
+            await ReplaceRequirementsAsync(role, request.Requirements, ct);
 
         if (request.Title is not null)
             role.Title = string.IsNullOrWhiteSpace(request.Title)
@@ -297,15 +284,7 @@ public sealed class ProjectService(TeamFinderDbContext db, NotificationService n
             role.Description = Blank(request.Description);
 
         if (request.Capacity is not null)
-        {
-            var occupied = await db.Memberships.CountAsync(m => m.ProjectRoleId == roleId && m.EndedAt == null, ct);
-            if (request.Capacity < occupied)
-                throw AppException.Conflict("CAPACITY_BELOW_OCCUPIED",
-                    $"В роли уже {occupied} участник(ов): количество мест не может быть меньше");
-            role.Capacity = request.Capacity.Value;
-            if (role.Capacity == occupied)
-                await ClosePendingForRoleAsync(project, role, ApplicationCloseReason.RoleFilled, ct);
-        }
+            await ChangeCapacityAsync(project, role, request.Capacity.Value, ct);
 
         project.UpdatedAt = clock.GetUtcNow();
         await db.SaveChangesAsync(ct);
@@ -415,6 +394,40 @@ public sealed class ProjectService(TeamFinderDbContext db, NotificationService n
             throw new AppException(StatusCodes.Status400BadRequest, "DUPLICATE_SKILL",
                 "Навык указан в роли несколько раз (один навык не может быть одновременно обязательным и желательным)",
                 new Dictionary<string, string[]> { [field] = ["Навык повторяется"] });
+    }
+
+    private async Task ChangeRoleTypeAsync(ProjectRole role, long roleTypeId, CancellationToken ct)
+    {
+        var names = await LoadRoleTypeNamesAsync([roleTypeId], ct);
+        var oldName = await db.RoleTypes.Where(t => t.Id == role.RoleTypeId)
+            .Select(t => t.Name).SingleAsync(ct);
+        if (role.Title == oldName) role.Title = names[roleTypeId];
+        role.RoleTypeId = roleTypeId;
+    }
+
+    private async Task ReplaceRequirementsAsync(
+        ProjectRole role, IReadOnlyCollection<RequirementInput> requirements, CancellationToken ct)
+    {
+        await DictionaryGuard.EnsureSkillsExistAsync(db, requirements.Select(r => r.SkillId).ToList(), ct);
+        db.RoleSkillRequirements.RemoveRange(role.SkillRequirements);
+        foreach (var requirement in requirements)
+            db.RoleSkillRequirements.Add(new RoleSkillRequirement
+            {
+                ProjectRoleId = role.Id, SkillId = requirement.SkillId,
+                RequirementType = requirement.Type!.Value, MinimumLevel = requirement.MinimumLevel,
+            });
+    }
+
+    private async Task ChangeCapacityAsync(
+        Project project, ProjectRole role, int capacity, CancellationToken ct)
+    {
+        var occupied = await db.Memberships.CountAsync(m => m.ProjectRoleId == role.Id && m.EndedAt == null, ct);
+        if (capacity < occupied)
+            throw AppException.Conflict("CAPACITY_BELOW_OCCUPIED",
+                $"В роли уже {occupied} участник(ов): количество мест не может быть меньше");
+        role.Capacity = capacity;
+        if (capacity == occupied)
+            await ClosePendingForRoleAsync(project, role, ApplicationCloseReason.RoleFilled, ct);
     }
 
     private async Task<Dictionary<long, string>> LoadRoleTypeNamesAsync(IEnumerable<long> ids, CancellationToken ct)
